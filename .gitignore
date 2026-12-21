@@ -1,0 +1,6 @@
+# Secrets: private keys, passwords, generated client configs
+.env
+ansible/inventory.ini
+ansible/clients/
+*.conf
+!ansible/templates/*.j2

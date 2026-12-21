@@ -1,0 +1,186 @@
+---
+# Provisions WireGuard VPN servers on Ubuntu 22.04/24.04 or Debian 12.
+#   ansible-galaxy collection install -r requirements.yml
+#   ansible-playbook playbook.yml
+# Client configs are downloaded to ./clients/<host>/<name>.conf
+- name: WireGuard VPN server
+  hosts: vpn
+  become: true
+
+  pre_tasks:
+    - name: Validate client list (unique names and IPs, IP octet 2-254)
+      ansible.builtin.assert:
+        that:
+          - wg_clients | map(attribute='name') | unique | length == wg_clients | length
+          - wg_clients | map(attribute='ip') | unique | length == wg_clients | length
+          - wg_clients | map(attribute='ip') | select('lt', 2) | list | length == 0
+          - wg_clients | map(attribute='ip') | select('gt', 254) | list | length == 0
+          - wg_clients | map(attribute='name') | reject('match', '^[A-Za-z0-9_-]{1,32}$') | list | length == 0
+        fail_msg: "wg_clients: names and ip octets must be unique, names [A-Za-z0-9_-], ip between 2 and 254"
+
+  tasks:
+    # ------------------------------------------------------------ packages
+    - name: Install packages
+      ansible.builtin.apt:
+        name: [wireguard, wireguard-tools, qrencode, ufw, unattended-upgrades, iptables]
+        update_cache: true
+        upgrade: safe
+
+    - name: Enable automatic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        mode: "0644"
+
+    # ------------------------------------------------------------ kernel
+    - name: Enable IP forwarding
+      ansible.posix.sysctl:
+        name: "{{ item }}"
+        value: "1"
+        sysctl_file: /etc/sysctl.d/99-wireguard.conf
+        reload: true
+      loop: [net.ipv4.ip_forward, net.ipv6.conf.all.forwarding]
+
+    - name: Remember the internet-facing interface
+      ansible.builtin.set_fact:
+        wan_if: "{{ ansible_default_ipv4.interface }}"
+
+    # ------------------------------------------------------------ keys
+    - name: Create key directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: [/etc/wireguard, /etc/wireguard/keys, /etc/wireguard/clients]
+
+    - name: Generate server key pair
+      ansible.builtin.shell: |
+        umask 077
+        wg genkey | tee server.key | wg pubkey > server.pub
+      args:
+        chdir: /etc/wireguard/keys
+        creates: /etc/wireguard/keys/server.key
+
+    - name: Generate client keys
+      ansible.builtin.shell: |
+        umask 077
+        wg genkey | tee {{ item.name }}.key | wg pubkey > {{ item.name }}.pub
+        wg genpsk > {{ item.name }}.psk
+      args:
+        chdir: /etc/wireguard/keys
+        creates: "/etc/wireguard/keys/{{ item.name }}.key"
+      loop: "{{ wg_clients }}"
+      loop_control: { label: "{{ item.name }}" }
+
+    - name: Read server keys
+      ansible.builtin.slurp:
+        src: "/etc/wireguard/keys/server.{{ item }}"
+      loop: [key, pub]
+      register: server_key_files
+      no_log: true
+
+    - name: Read client keys
+      ansible.builtin.slurp:
+        src: "/etc/wireguard/keys/{{ item.0.name }}.{{ item.1 }}"
+      loop: "{{ wg_clients | product(['key', 'pub', 'psk']) | list }}"
+      register: client_key_files
+      no_log: true
+
+    - name: Index server keys
+      ansible.builtin.set_fact:
+        server_private_key: "{{ server_key_files.results[0].content | b64decode | trim }}"
+        server_public_key: "{{ server_key_files.results[1].content | b64decode | trim }}"
+      no_log: true
+
+    - name: Index client keys
+      ansible.builtin.set_fact:
+        client_keys: "{{ client_keys | default({}) | combine({item.item.0.name: {item.item.1: (item.content | b64decode | trim)}}, recursive=true) }}"
+      loop: "{{ client_key_files.results }}"
+      no_log: true
+
+    # ------------------------------------------------------------ configs
+    - name: Write server config
+      ansible.builtin.template:
+        src: wg0.conf.j2
+        dest: /etc/wireguard/wg0.conf
+        mode: "0600"
+      notify: Reload WireGuard
+      no_log: true
+
+    - name: Write client configs
+      ansible.builtin.template:
+        src: client.conf.j2
+        dest: "/etc/wireguard/clients/{{ item.name }}.conf"
+        mode: "0600"
+      loop: "{{ wg_clients }}"
+      loop_control: { label: "{{ item.name }}" }
+      no_log: true
+
+    - name: Find client configs on server
+      ansible.builtin.find:
+        paths: /etc/wireguard/clients
+        patterns: "*.conf"
+      register: existing_client_confs
+
+    - name: Delete configs of revoked clients
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ existing_client_confs.files }}"
+      loop_control: { label: "{{ item.path | basename }}" }
+      when: (item.path | basename | regex_replace('\.conf$', '')) not in (wg_clients | map(attribute='name'))
+
+    - name: Download client configs to ./clients/{{ inventory_hostname }}/
+      ansible.builtin.fetch:
+        src: "/etc/wireguard/clients/{{ item.name }}.conf"
+        dest: "{{ playbook_dir }}/clients/{{ inventory_hostname }}/{{ item.name }}.conf"
+        flat: true
+      loop: "{{ wg_clients }}"
+      loop_control: { label: "{{ item.name }}" }
+
+    # ------------------------------------------------------------ firewall
+    - name: Allow SSH
+      community.general.ufw: { rule: allow, name: OpenSSH }
+
+    - name: Allow WireGuard
+      community.general.ufw: { rule: allow, port: "{{ wg_port | string }}", proto: udp }
+
+    - name: Allow forwarding from VPN to internet
+      community.general.ufw:
+        rule: allow
+        route: true
+        interface_in: wg0
+        interface_out: "{{ wan_if }}"
+
+    - name: Enable firewall (deny incoming by default)
+      community.general.ufw: { state: enabled, policy: deny, direction: incoming }
+
+    # ------------------------------------------------------------ service
+    - name: Start WireGuard
+      ansible.builtin.systemd:
+        name: wg-quick@wg0
+        enabled: true
+        state: started
+
+    # ------------------------------------------------------------ ssh
+    - name: Harden SSH (key-only login)
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/99-hardening.conf
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin prohibit-password
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      when: harden_ssh | bool
+      notify: Reload SSH
+
+  handlers:
+    - name: Reload WireGuard
+      # Re-reads peers without dropping connected clients.
+      ansible.builtin.systemd: { name: wg-quick@wg0, state: reloaded }
+
+    - name: Reload SSH
+      ansible.builtin.systemd: { name: ssh, state: reloaded }

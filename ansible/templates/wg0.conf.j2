@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+[Interface]
+Address = {{ wg_subnet }}.1/24
+ListenPort = {{ wg_port }}
+PrivateKey = {{ server_private_key }}
+PostUp   = iptables -t nat -A POSTROUTING -s {{ wg_subnet }}.0/24 -o {{ wan_if }} -j MASQUERADE; iptables -I FORWARD -i wg0 -j ACCEPT; iptables -I FORWARD -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostDown = iptables -t nat -D POSTROUTING -s {{ wg_subnet }}.0/24 -o {{ wan_if }} -j MASQUERADE; iptables -D FORWARD -i wg0 -j ACCEPT; iptables -D FORWARD -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+{% for c in wg_clients %}
+
+# client: {{ c.name }}
+[Peer]
+PublicKey = {{ client_keys[c.name].pub }}
+PresharedKey = {{ client_keys[c.name].psk }}
+AllowedIPs = {{ wg_subnet }}.{{ c.ip }}/32
+{% endfor %}

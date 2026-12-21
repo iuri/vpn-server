@@ -1,0 +1,18 @@
+# WireGuard settings. Edit, then re-run the playbook to apply.
+
+wg_port: 51820
+wg_subnet: "10.8.0"            # VPN network is {{ wg_subnet }}.0/24, server is .1
+wg_dns: "1.1.1.1, 1.0.0.1"
+# Public address clients connect to. Defaults to the inventory host.
+# Set to a DNS name (e.g. vpn.example.com) if you have one.
+wg_endpoint: "{{ ansible_host | default(inventory_hostname) }}"
+
+# Devices. Give each a FIXED, unique ip octet (2-254) - never reuse one.
+# Delete an entry and re-run the playbook to revoke that device.
+wg_clients:
+  - { name: laptop, ip: 2 }
+  - { name: phone,  ip: 3 }
+
+# Disable SSH password login and root password login (key-only).
+# Make sure your SSH key works before enabling.
+harden_ssh: true
