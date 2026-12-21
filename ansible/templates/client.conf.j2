@@ -1,0 +1,12 @@
+[Interface]
+PrivateKey = {{ client_keys[item.name].key }}
+Address = {{ wg_subnet }}.{{ item.ip }}/32
+DNS = {{ wg_dns }}
+
+[Peer]
+PublicKey = {{ server_public_key }}
+PresharedKey = {{ client_keys[item.name].psk }}
+Endpoint = {{ wg_endpoint }}:{{ wg_port }}
+# Route ALL traffic (IPv4 + IPv6) through the VPN; IPv6 is included to prevent leaks.
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
